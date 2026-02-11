@@ -185,7 +185,7 @@ void Report_Status(void)
     if (zn5x_get_latest(&sample) && zn5x_format_net(&sample, thrust_buffer, sizeof(thrust_buffer)))
     {
       len = snprintf(tx_buffer, TX_BUFFER_SIZE,
-               "TIME:%" PRIu32 ",PULSE:%" PRIu16 ",THRUST:%s\r\n",
+               "TIME=" PRIu32 ",PULSE=" PRIu16 ",THRUST=%s\r\n",
                timestamp, current_pulse, thrust_buffer);
     }
     else
