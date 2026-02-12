@@ -22,7 +22,6 @@
 #include "usart.h"
 #include "gpio.h"
 
-
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include <stdio.h>
@@ -50,6 +49,13 @@
 
 // 上报周期 (ms)
 #define REPORT_INTERVAL 200
+
+// Temporary debug: forward USART2 raw bytes to USART1.
+#define USART2_PASSTHROUGH_DEBUG 0
+#define USART2_DEBUG_BUF_SIZE    128
+
+// 1: USART1 only outputs raw USART2 passthrough bytes.
+#define PURE_USART2_OUTPUT       0
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -68,6 +74,12 @@ uint8_t rx_index = 0;                        // command RX index
 uint32_t last_report_time = 0;               // 上次上报时间
 volatile uint8_t cmd_ready = 0;              // 命令就绪标志 (在主循环处理)
 char cmd_buffer[RX_BUFFER_SIZE];             // 完整命令缓存 (以\0结尾)
+#if USART2_PASSTHROUGH_DEBUG
+volatile uint8_t usart2_dbg_buf[USART2_DEBUG_BUF_SIZE];
+volatile uint16_t usart2_dbg_head = 0;
+volatile uint16_t usart2_dbg_tail = 0;
+volatile uint32_t usart2_dbg_drop_cnt = 0;
+#endif
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -78,6 +90,7 @@ void Set_Motor_Pulse(uint16_t pulse);
 void Parse_Command(char* cmd);
 void Report_Status(void);
 void Process_Pending_Command(void);
+void Flush_USART2_Debug_Passthrough(void);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -138,8 +151,10 @@ void Parse_Command(char* cmd)
 
     if (endptr == value_str)
     {
+#if !PURE_USART2_OUTPUT
       const char* err = "ERR,BAD_CMD\r\n";
       HAL_UART_Transmit(&huart1, (uint8_t*)err, (uint16_t)strlen(err), 100);
+#endif
       return;
     }
 
@@ -148,14 +163,17 @@ void Parse_Command(char* cmd)
 
     if (*endptr != '\0')
     {
+#if !PURE_USART2_OUTPUT
       const char* err = "ERR,BAD_CMD\r\n";
       HAL_UART_Transmit(&huart1, (uint8_t*)err, (uint16_t)strlen(err), 100);
+#endif
       return;
     }
 
     Set_Motor_Pulse((uint16_t)value);
 
     // 回显确认
+#if !PURE_USART2_OUTPUT
     char tx_buf[TX_BUFFER_SIZE];
     int len = snprintf(tx_buf, TX_BUFFER_SIZE, "OK,PULSE:%u\r\n", current_pulse);
     if (len < 0)
@@ -163,11 +181,14 @@ void Parse_Command(char* cmd)
     if (len >= TX_BUFFER_SIZE)
       len = TX_BUFFER_SIZE - 1;
     HAL_UART_Transmit(&huart1, (uint8_t*)tx_buf, (uint16_t)len, 100);
+#endif
   }
   else
   {
+#if !PURE_USART2_OUTPUT
     const char* err = "ERR,UNKNOWN_CMD\r\n";
     HAL_UART_Transmit(&huart1, (uint8_t*)err, (uint16_t)strlen(err), 100);
+#endif
   }
 }
 
@@ -176,6 +197,9 @@ void Parse_Command(char* cmd)
   */
 void Report_Status(void)
 {
+#if PURE_USART2_OUTPUT
+    return;
+#else
     char tx_buffer[TX_BUFFER_SIZE];
     char thrust_buffer[24];
     uint32_t timestamp = HAL_GetTick();
@@ -185,13 +209,13 @@ void Report_Status(void)
     if (zn5x_get_latest(&sample) && zn5x_format_net(&sample, thrust_buffer, sizeof(thrust_buffer)))
     {
       len = snprintf(tx_buffer, TX_BUFFER_SIZE,
-               "TIME=" PRIu32 ",PULSE=" PRIu16 ",THRUST=%s\r\n",
+               "TIME=%" PRIu32 ",PULSE=%" PRIu16 ",THRUST=%s\r\n",
                timestamp, current_pulse, thrust_buffer);
     }
     else
     {
       len = snprintf(tx_buffer, TX_BUFFER_SIZE,
-               "TIME:%" PRIu32 ",PULSE:%" PRIu16 ",THRUST:NA\r\n",
+               "TIME=%" PRIu32 ",PULSE=%" PRIu16 ",THRUST=NA\r\n",
                timestamp, current_pulse);
     }
     if (len < 0)
@@ -199,6 +223,7 @@ void Report_Status(void)
     if (len >= TX_BUFFER_SIZE)
       len = TX_BUFFER_SIZE - 1;
     HAL_UART_Transmit(&huart1, (uint8_t*)tx_buffer, (uint16_t)len, 100);
+#endif
 }
 
   /**
@@ -219,6 +244,23 @@ void Report_Status(void)
     local_cmd[RX_BUFFER_SIZE - 1] = '\0';
     Parse_Command(local_cmd);
   }
+
+void Flush_USART2_Debug_Passthrough(void)
+{
+#if USART2_PASSTHROUGH_DEBUG
+  while (usart2_dbg_tail != usart2_dbg_head)
+  {
+    uint8_t b;
+
+    __disable_irq();
+    b = usart2_dbg_buf[usart2_dbg_tail];
+    usart2_dbg_tail = (uint16_t)((usart2_dbg_tail + 1U) % USART2_DEBUG_BUF_SIZE);
+    __enable_irq();
+
+    HAL_UART_Transmit(&huart1, &b, 1U, 10U);
+  }
+#endif
+}
 
 /**
   * @brief  串口接收完成回调函数
@@ -252,6 +294,18 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
     }
     else if (huart->Instance == USART2)
     {
+#if USART2_PASSTHROUGH_DEBUG
+        uint16_t next = (uint16_t)((usart2_dbg_head + 1U) % USART2_DEBUG_BUF_SIZE);
+        if (next != usart2_dbg_tail)
+        {
+          usart2_dbg_buf[usart2_dbg_head] = uart2_rx_data;
+          usart2_dbg_head = next;
+        }
+        else
+        {
+          usart2_dbg_drop_cnt++;
+        }
+#endif
         zn5x_feed_byte(uart2_rx_data, HAL_GetTick());
         HAL_UART_Receive_IT(&huart2, &uart2_rx_data, 1);
     }
@@ -294,19 +348,33 @@ int main(void)
   /* USER CODE BEGIN 2 */
 
   // 发送启动信息
+#if !PURE_USART2_OUTPUT
   char* start_msg = "\r\n=== ESC Controller Started ===\r\n";
   HAL_UART_Transmit(&huart1, (uint8_t*)start_msg, strlen(start_msg), 100);
   
   char* init_msg = "Initializing ESC...\r\n";
   HAL_UART_Transmit(&huart1, (uint8_t*)init_msg, strlen(init_msg), 100);
+#endif
   
   // 电调初始化
   ESC_Init();
   
+#if !PURE_USART2_OUTPUT
   char* ready_msg = "ESC Ready! Send PWM:1000~2000\r\n";
   HAL_UART_Transmit(&huart1, (uint8_t*)ready_msg, strlen(ready_msg), 100);
+#endif
+
+  // Force RS485 transceiver into RX mode (DE/RE tied to PA4).
+  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, GPIO_PIN_RESET);
 
   zn5x_init();
+
+#if USART2_PASSTHROUGH_DEBUG && !PURE_USART2_OUTPUT
+  {
+    const char *dbg_msg = "[DBG] USART2 raw passthrough to USART1 enabled\r\n";
+    HAL_UART_Transmit(&huart1, (uint8_t*)dbg_msg, (uint16_t)strlen(dbg_msg), 100);
+  }
+#endif
   
   // 启动串口中断接收
   HAL_UART_Receive_IT(&huart1, &uart1_rx_data, 1);
@@ -323,14 +391,17 @@ int main(void)
     /* USER CODE BEGIN 3 */
     // 处理串口命令
     Process_Pending_Command();
+    Flush_USART2_Debug_Passthrough();
     zn5x_poll_timeout(HAL_GetTick());
 
     // 定时上报状态
+#if !PURE_USART2_OUTPUT
     if (HAL_GetTick() - last_report_time >= REPORT_INTERVAL)
     {
         Report_Status();
         last_report_time = HAL_GetTick();
     }
+#endif
   }
   /* USER CODE END 3 */
 }

@@ -9,8 +9,7 @@ extern "C" {
 #include <stddef.h>
 #include <stdint.h>
 
-#define ZN5X_FRAME_HEADER_0 0xEAU
-#define ZN5X_FRAME_HEADER_1 0x97U
+#define ZN5X_MODBUS_FUNC_READ_HOLDING 0x03U
 #define ZN5X_EXPECTED_LEN 22U
 #define ZN5X_MAX_PAYLOAD_LEN 64U
 #define ZN5X_FRAME_TIMEOUT_MS 20U

@@ -7,12 +7,12 @@
 
 typedef enum
 {
-  ZN5X_WAIT_EA = 0,
-  ZN5X_WAIT_97,
-  ZN5X_READ_ADDR,
-  ZN5X_READ_FUNC,
+  ZN5X_WAIT_ADDR = 0,
+  ZN5X_WAIT_FUNC,
   ZN5X_READ_LEN,
-  ZN5X_READ_PAYLOAD
+  ZN5X_READ_PAYLOAD,
+  ZN5X_READ_CRC_LO,
+  ZN5X_READ_CRC_HI
 } ZN5X_ParseState;
 
 typedef struct
@@ -23,6 +23,8 @@ typedef struct
   uint8_t len;
   uint8_t payload[ZN5X_MAX_PAYLOAD_LEN];
   uint8_t payload_index;
+  uint8_t crc_lo;
+  uint8_t crc_hi;
   uint32_t last_byte_ms;
 } ZN5X_Parser;
 
@@ -34,11 +36,13 @@ static uint32_t g_frame_err_cnt = 0U;
 
 static void zn5x_parser_reset(void)
 {
-  g_parser.state = ZN5X_WAIT_EA;
+  g_parser.state = ZN5X_WAIT_ADDR;
   g_parser.addr = 0U;
   g_parser.func = 0U;
   g_parser.len = 0U;
   g_parser.payload_index = 0U;
+  g_parser.crc_lo = 0U;
+  g_parser.crc_hi = 0U;
   g_parser.last_byte_ms = 0U;
 }
 
@@ -63,6 +67,51 @@ static int32_t zn5x_cdab_i32(uint16_t reg_hi, uint16_t reg_lo)
 static void zn5x_record_error(void)
 {
   g_frame_err_cnt++;
+}
+
+static uint16_t zn5x_modbus_crc16(const uint8_t *data, uint16_t len)
+{
+  uint16_t crc = 0xFFFFU;
+
+  for (uint16_t i = 0U; i < len; i++)
+  {
+    crc ^= data[i];
+    for (uint8_t j = 0U; j < 8U; j++)
+    {
+      if ((crc & 0x0001U) != 0U)
+      {
+        crc = (uint16_t)((crc >> 1) ^ 0xA001U);
+      }
+      else
+      {
+        crc >>= 1;
+      }
+    }
+  }
+
+  return crc;
+}
+
+static bool zn5x_crc_ok(void)
+{
+  uint8_t buf[3U + ZN5X_MAX_PAYLOAD_LEN];
+  uint16_t calc_crc;
+  uint16_t recv_crc;
+  uint16_t n;
+
+  buf[0] = g_parser.addr;
+  buf[1] = g_parser.func;
+  buf[2] = g_parser.len;
+  if (g_parser.len > 0U)
+  {
+    memcpy(&buf[3], g_parser.payload, g_parser.len);
+  }
+
+  n = (uint16_t)(3U + g_parser.len);
+  calc_crc = zn5x_modbus_crc16(buf, n);
+  recv_crc = (uint16_t)g_parser.crc_lo | ((uint16_t)g_parser.crc_hi << 8);
+
+  return (calc_crc == recv_crc);
 }
 
 static void zn5x_process_frame(uint32_t now_ms)
@@ -101,12 +150,6 @@ static void zn5x_process_frame(uint32_t now_ms)
   g_has_valid = true;
 }
 
-static void zn5x_enter_wait_97(uint32_t now_ms)
-{
-  g_parser.state = ZN5X_WAIT_97;
-  g_parser.last_byte_ms = now_ms;
-}
-
 static uint32_t zn5x_irq_save(void)
 {
   uint32_t primask = __get_PRIMASK();
@@ -137,39 +180,25 @@ void zn5x_feed_byte(uint8_t b, uint32_t now_ms)
 {
   switch (g_parser.state)
   {
-    case ZN5X_WAIT_EA:
-      if (b == ZN5X_FRAME_HEADER_0)
-      {
-        zn5x_enter_wait_97(now_ms);
-      }
+    case ZN5X_WAIT_ADDR:
+      g_parser.addr = b;
+      g_parser.state = ZN5X_WAIT_FUNC;
+      g_parser.last_byte_ms = now_ms;
       break;
 
-    case ZN5X_WAIT_97:
-      if (b == ZN5X_FRAME_HEADER_1)
+    case ZN5X_WAIT_FUNC:
+      if (b == ZN5X_MODBUS_FUNC_READ_HOLDING)
       {
-        g_parser.state = ZN5X_READ_ADDR;
+        g_parser.func = b;
+        g_parser.state = ZN5X_READ_LEN;
         g_parser.last_byte_ms = now_ms;
-      }
-      else if (b == ZN5X_FRAME_HEADER_0)
-      {
-        zn5x_enter_wait_97(now_ms);
       }
       else
       {
-        zn5x_parser_reset();
+        /* sliding re-sync: current byte may be next frame addr */
+        g_parser.addr = b;
+        g_parser.last_byte_ms = now_ms;
       }
-      break;
-
-    case ZN5X_READ_ADDR:
-      g_parser.addr = b;
-      g_parser.state = ZN5X_READ_FUNC;
-      g_parser.last_byte_ms = now_ms;
-      break;
-
-    case ZN5X_READ_FUNC:
-      g_parser.func = b;
-      g_parser.state = ZN5X_READ_LEN;
-      g_parser.last_byte_ms = now_ms;
       break;
 
     case ZN5X_READ_LEN:
@@ -177,15 +206,12 @@ void zn5x_feed_byte(uint8_t b, uint32_t now_ms)
       g_parser.payload_index = 0U;
       g_parser.last_byte_ms = now_ms;
 
-      if (g_parser.len > ZN5X_MAX_PAYLOAD_LEN)
+      if ((g_parser.len == 0U) || (g_parser.len > ZN5X_MAX_PAYLOAD_LEN))
       {
         zn5x_record_error();
-        zn5x_parser_reset();
-      }
-      else if (g_parser.len == 0U)
-      {
-        zn5x_process_frame(now_ms);
-        zn5x_parser_reset();
+        /* sliding re-sync: current byte may be next frame addr */
+        g_parser.addr = b;
+        g_parser.state = ZN5X_WAIT_FUNC;
       }
       else
       {
@@ -199,9 +225,28 @@ void zn5x_feed_byte(uint8_t b, uint32_t now_ms)
 
       if (g_parser.payload_index >= g_parser.len)
       {
-        zn5x_process_frame(now_ms);
-        zn5x_parser_reset();
+        g_parser.state = ZN5X_READ_CRC_LO;
       }
+      break;
+
+    case ZN5X_READ_CRC_LO:
+      g_parser.crc_lo = b;
+      g_parser.last_byte_ms = now_ms;
+      g_parser.state = ZN5X_READ_CRC_HI;
+      break;
+
+    case ZN5X_READ_CRC_HI:
+      g_parser.crc_hi = b;
+      g_parser.last_byte_ms = now_ms;
+      if (zn5x_crc_ok())
+      {
+        zn5x_process_frame(now_ms);
+      }
+      else
+      {
+        zn5x_record_error();
+      }
+      zn5x_parser_reset();
       break;
 
     default:
@@ -212,7 +257,7 @@ void zn5x_feed_byte(uint8_t b, uint32_t now_ms)
 
 void zn5x_poll_timeout(uint32_t now_ms)
 {
-  if (g_parser.state == ZN5X_WAIT_EA)
+  if (g_parser.state == ZN5X_WAIT_ADDR)
   {
     return;
   }
@@ -263,9 +308,9 @@ bool zn5x_format_net(const ZN5X_Sample *s, char *buf, size_t n)
 {
   uint16_t decimals;
   uint32_t scale;
-  uint64_t abs_raw;
-  uint64_t integer_part;
-  uint64_t frac_part;
+  uint32_t abs_raw;
+  uint32_t integer_part;
+  uint32_t frac_part;
   bool neg;
   int len;
 
@@ -283,11 +328,11 @@ bool zn5x_format_net(const ZN5X_Sample *s, char *buf, size_t n)
   neg = (s->net_raw < 0);
   if (neg)
   {
-    abs_raw = (uint64_t)(-(int64_t)s->net_raw);
+    abs_raw = (uint32_t)(-(int64_t)s->net_raw);
   }
   else
   {
-    abs_raw = (uint64_t)s->net_raw;
+    abs_raw = (uint32_t)s->net_raw;
   }
 
   scale = zn5x_pow10_u32(decimals);
@@ -296,15 +341,15 @@ bool zn5x_format_net(const ZN5X_Sample *s, char *buf, size_t n)
 
   if (decimals == 0U)
   {
-    len = snprintf(buf, n, "%s%llu", neg ? "-" : "", (unsigned long long)integer_part);
+    len = snprintf(buf, n, "%s%lu", neg ? "-" : "", (unsigned long)integer_part);
   }
   else
   {
     char frac_buf[16];
-    (void)snprintf(frac_buf, sizeof(frac_buf), "%0*llu", (int)decimals,
-                   (unsigned long long)frac_part);
-    len = snprintf(buf, n, "%s%llu.%s", neg ? "-" : "",
-                   (unsigned long long)integer_part, frac_buf);
+    (void)snprintf(frac_buf, sizeof(frac_buf), "%0*lu", (int)decimals,
+                   (unsigned long)frac_part);
+    len = snprintf(buf, n, "%s%lu.%s", neg ? "-" : "",
+                   (unsigned long)integer_part, frac_buf);
   }
 
   if ((len < 0) || ((size_t)len >= n))
