@@ -33,6 +33,27 @@
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
+typedef enum
+{
+  SCAN_STATE_IDLE = 0,
+  SCAN_STATE_START_TARE,
+  SCAN_STATE_POINT_BASELINE,
+  SCAN_STATE_POINT_SETTLE,
+  SCAN_STATE_POINT_STEADY,
+  SCAN_STATE_END_TARE,
+  SCAN_STATE_DONE,
+  SCAN_STATE_ABORTED
+} ScanRunState;
+
+typedef struct
+{
+  uint8_t active;
+  uint8_t point_index;
+  ScanRunState state;
+  uint16_t target_pwm;
+  uint32_t phase_start_ms;
+  uint32_t next_log_ms;
+} ScanContext;
 
 /* USER CODE END PTD */
 
@@ -45,10 +66,20 @@
 
 // 串口缓冲区大小
 #define RX_BUFFER_SIZE  32
-#define TX_BUFFER_SIZE  96
+#define TX_BUFFER_SIZE  160
 
 // 上报周期 (ms)
 #define REPORT_INTERVAL 200
+
+#define SCAN_FWD_START_PWM    1520U
+#define SCAN_STEP_PWM         20U
+#define SCAN_POINT_COUNT      25U
+#define SCAN_BASELINE_MS      3000U
+#define SCAN_SETTLE_MS        2000U
+#define SCAN_STEADY_MS        4000U
+#define SCAN_START_TARE_MS    10000U
+#define SCAN_END_TARE_MS      10000U
+#define SCAN_LOG_INTERVAL_MS  100U
 
 // Temporary debug: forward USART2 raw bytes to USART1.
 #define USART2_PASSTHROUGH_DEBUG 0
@@ -74,6 +105,7 @@ uint8_t rx_index = 0;                        // command RX index
 uint32_t last_report_time = 0;               // 上次上报时间
 volatile uint8_t cmd_ready = 0;              // 命令就绪标志 (在主循环处理)
 char cmd_buffer[RX_BUFFER_SIZE];             // 完整命令缓存 (以\0结尾)
+static ScanContext g_scan = {0};
 #if USART2_PASSTHROUGH_DEBUG
 volatile uint8_t usart2_dbg_buf[USART2_DEBUG_BUF_SIZE];
 volatile uint16_t usart2_dbg_head = 0;
@@ -91,6 +123,11 @@ void Parse_Command(char* cmd);
 void Report_Status(void);
 void Process_Pending_Command(void);
 void Flush_USART2_Debug_Passthrough(void);
+uint8_t Scan_Start(void);
+uint8_t Scan_Stop(void);
+void Scan_Process(void);
+void Scan_MaybeLog(uint32_t now_ms);
+void Scan_Report_Status(void);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -104,11 +141,11 @@ void ESC_Init(void)
 {
     // 1. 启动PWM输出
     HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_2);
-    
+  
     // 2. 发送最高转速信号 (2ms) - 等待哔声
     __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_2, PWM_MAX);
     HAL_Delay(1000);
-    
+  
     // 3. 发送停止信号 (1.5ms) - 等待哔声
     __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_2, PWM_STOP);
     HAL_Delay(1000);
@@ -131,6 +168,346 @@ void Set_Motor_Pulse(uint16_t pulse)
     __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_2, pulse);
 }
 
+static void UART1_Send_Text(const char *msg)
+{
+#if !PURE_USART2_OUTPUT
+  if (msg == NULL)
+  {
+    return;
+  }
+  HAL_UART_Transmit(&huart1, (uint8_t *)msg, (uint16_t)strlen(msg), 100);
+#else
+  (void)msg;
+#endif
+}
+
+static uint16_t Scan_Target_For_Index(uint8_t index)
+{
+  if (index >= SCAN_POINT_COUNT)
+  {
+    index = (uint8_t)(SCAN_POINT_COUNT - 1U);
+  }
+  return (uint16_t)(SCAN_FWD_START_PWM + ((uint16_t)index * SCAN_STEP_PWM));
+}
+
+static const char *Scan_State_Name(ScanRunState state)
+{
+  switch (state)
+  {
+    case SCAN_STATE_IDLE: return "IDLE";
+    case SCAN_STATE_START_TARE: return "START_TARE";
+    case SCAN_STATE_POINT_BASELINE: return "POINT_BASELINE";
+    case SCAN_STATE_POINT_SETTLE: return "POINT_SETTLE";
+    case SCAN_STATE_POINT_STEADY: return "POINT_STEADY";
+    case SCAN_STATE_END_TARE: return "END_TARE";
+    case SCAN_STATE_DONE: return "DONE";
+    case SCAN_STATE_ABORTED: return "ABORTED";
+    default: return "UNKNOWN";
+  }
+}
+
+static uint8_t Scan_State_To_PhaseId(ScanRunState state, uint8_t *out_phase_id)
+{
+  if (out_phase_id == NULL)
+  {
+    return 0U;
+  }
+
+  switch (state)
+  {
+    case SCAN_STATE_START_TARE:
+    case SCAN_STATE_POINT_BASELINE:
+    case SCAN_STATE_END_TARE:
+      *out_phase_id = 0U;
+      return 1U;
+    case SCAN_STATE_POINT_SETTLE:
+      *out_phase_id = 1U;
+      return 1U;
+    case SCAN_STATE_POINT_STEADY:
+      *out_phase_id = 2U;
+      return 1U;
+    default:
+      return 0U;
+  }
+}
+
+static uint16_t Scan_State_TargetPwm(void)
+{
+  if ((g_scan.state == SCAN_STATE_START_TARE) || (g_scan.state == SCAN_STATE_END_TARE))
+  {
+    return PWM_STOP;
+  }
+  return g_scan.target_pwm;
+}
+
+static void Scan_Log_Row(uint16_t u_cmd, uint16_t target_pwm, uint8_t phase_id)
+{
+#if !PURE_USART2_OUTPUT
+  char tx_buffer[TX_BUFFER_SIZE];
+  char thrust_buffer[24];
+  uint32_t timestamp = HAL_GetTick();
+  ZN5X_Sample sample;
+  int len;
+
+  if (zn5x_get_latest(&sample) && zn5x_format_net(&sample, thrust_buffer, sizeof(thrust_buffer)))
+  {
+    len = snprintf(tx_buffer, sizeof(tx_buffer), "%" PRIu32 ",%" PRIu16 ",%" PRIu16 ",%u,%s\r\n",
+                   timestamp, u_cmd, target_pwm, (unsigned int)phase_id, thrust_buffer);
+  }
+  else
+  {
+    len = snprintf(tx_buffer, sizeof(tx_buffer), "%" PRIu32 ",%" PRIu16 ",%" PRIu16 ",%u,NA\r\n",
+                   timestamp, u_cmd, target_pwm, (unsigned int)phase_id);
+  }
+
+  if (len < 0)
+  {
+    return;
+  }
+  if (len >= (int)sizeof(tx_buffer))
+  {
+    len = (int)sizeof(tx_buffer) - 1;
+  }
+  HAL_UART_Transmit(&huart1, (uint8_t *)tx_buffer, (uint16_t)len, 100);
+#else
+  (void)u_cmd;
+  (void)target_pwm;
+  (void)phase_id;
+#endif
+}
+
+static void Scan_Log_Current_Phase(void)
+{
+  uint8_t phase_id;
+
+  if (!g_scan.active)
+  {
+    return;
+  }
+
+  if (!Scan_State_To_PhaseId(g_scan.state, &phase_id))
+  {
+    return;
+  }
+
+  Scan_Log_Row(current_pulse, Scan_State_TargetPwm(), phase_id);
+}
+
+static void Scan_Enter_State(ScanRunState state, uint32_t now_ms)
+{
+  g_scan.state = state;
+  g_scan.phase_start_ms = now_ms;
+  g_scan.next_log_ms = now_ms + SCAN_LOG_INTERVAL_MS;
+
+  switch (state)
+  {
+    case SCAN_STATE_START_TARE:
+      g_scan.target_pwm = PWM_STOP;
+      Set_Motor_Pulse(PWM_STOP);
+      break;
+
+    case SCAN_STATE_POINT_BASELINE:
+      g_scan.target_pwm = Scan_Target_For_Index(g_scan.point_index);
+      Set_Motor_Pulse(PWM_STOP);
+      break;
+
+    case SCAN_STATE_POINT_SETTLE:
+    case SCAN_STATE_POINT_STEADY:
+      g_scan.target_pwm = Scan_Target_For_Index(g_scan.point_index);
+      Set_Motor_Pulse(g_scan.target_pwm);
+      break;
+
+    case SCAN_STATE_END_TARE:
+      g_scan.target_pwm = PWM_STOP;
+      Set_Motor_Pulse(PWM_STOP);
+      break;
+
+    default:
+      break;
+  }
+
+  Scan_Log_Current_Phase();
+}
+
+static void Scan_Finish(ScanRunState final_state)
+{
+  g_scan.active = 0U;
+  g_scan.state = final_state;
+  g_scan.phase_start_ms = HAL_GetTick();
+  g_scan.next_log_ms = 0U;
+  g_scan.target_pwm = PWM_STOP;
+  Set_Motor_Pulse(PWM_STOP);
+
+  if (final_state == SCAN_STATE_DONE)
+  {
+    UART1_Send_Text("OK,SCAN:DONE\r\n");
+  }
+  else if (final_state == SCAN_STATE_ABORTED)
+  {
+    UART1_Send_Text("OK,SCAN:ABORTED\r\n");
+  }
+}
+
+uint8_t Scan_Start(void)
+{
+  uint32_t now_ms;
+
+  if (g_scan.active)
+  {
+    return 0U;
+  }
+
+  g_scan.active = 1U;
+  g_scan.point_index = 0U;
+  g_scan.target_pwm = PWM_STOP;
+  g_scan.phase_start_ms = 0U;
+  g_scan.next_log_ms = 0U;
+  g_scan.state = SCAN_STATE_IDLE;
+
+  now_ms = HAL_GetTick();
+  Scan_Enter_State(SCAN_STATE_START_TARE, now_ms);
+  return 1U;
+}
+
+uint8_t Scan_Stop(void)
+{
+  if (!g_scan.active)
+  {
+    return 0U;
+  }
+
+  Scan_Finish(SCAN_STATE_ABORTED);
+  return 1U;
+}
+
+void Scan_Report_Status(void)
+{
+#if !PURE_USART2_OUTPUT
+  char tx_buf[TX_BUFFER_SIZE];
+  int len;
+
+  if (!g_scan.active)
+  {
+    len = snprintf(tx_buf, sizeof(tx_buf),
+                   "SCAN,ACTIVE=0,STATE=%s,PULSE=%" PRIu16 "\r\n",
+                   Scan_State_Name(g_scan.state), current_pulse);
+  }
+  else
+  {
+    len = snprintf(tx_buf, sizeof(tx_buf),
+                   "SCAN,ACTIVE=1,STATE=%s,IDX=%u/%u,TARGET=%" PRIu16 ",PULSE=%" PRIu16 "\r\n",
+                   Scan_State_Name(g_scan.state),
+                   (unsigned int)(g_scan.point_index + 1U),
+                   (unsigned int)SCAN_POINT_COUNT,
+                   Scan_State_TargetPwm(),
+                   current_pulse);
+  }
+
+  if (len < 0)
+  {
+    return;
+  }
+  if (len >= (int)sizeof(tx_buf))
+  {
+    len = (int)sizeof(tx_buf) - 1;
+  }
+  HAL_UART_Transmit(&huart1, (uint8_t *)tx_buf, (uint16_t)len, 100);
+#endif
+}
+
+void Scan_MaybeLog(uint32_t now_ms)
+{
+  if (!g_scan.active)
+  {
+    return;
+  }
+
+  if ((int32_t)(now_ms - g_scan.next_log_ms) >= 0)
+  {
+    Scan_Log_Current_Phase();
+    g_scan.next_log_ms = now_ms + SCAN_LOG_INTERVAL_MS;
+  }
+}
+
+void Scan_Process(void)
+{
+  uint32_t now_ms;
+  uint32_t elapsed_ms;
+  uint8_t advanced;
+
+  if (!g_scan.active)
+  {
+    return;
+  }
+
+  now_ms = HAL_GetTick();
+
+  do
+  {
+    advanced = 0U;
+    elapsed_ms = now_ms - g_scan.phase_start_ms;
+
+    switch (g_scan.state)
+    {
+      case SCAN_STATE_START_TARE:
+        if (elapsed_ms >= SCAN_START_TARE_MS)
+        {
+          Scan_Enter_State(SCAN_STATE_POINT_BASELINE, now_ms);
+          advanced = 1U;
+        }
+        break;
+
+      case SCAN_STATE_POINT_BASELINE:
+        if (elapsed_ms >= SCAN_BASELINE_MS)
+        {
+          Scan_Enter_State(SCAN_STATE_POINT_SETTLE, now_ms);
+          advanced = 1U;
+        }
+        break;
+
+      case SCAN_STATE_POINT_SETTLE:
+        if (elapsed_ms >= SCAN_SETTLE_MS)
+        {
+          Scan_Enter_State(SCAN_STATE_POINT_STEADY, now_ms);
+          advanced = 1U;
+        }
+        break;
+
+      case SCAN_STATE_POINT_STEADY:
+        if (elapsed_ms >= SCAN_STEADY_MS)
+        {
+          if ((uint8_t)(g_scan.point_index + 1U) < SCAN_POINT_COUNT)
+          {
+            g_scan.point_index++;
+            Scan_Enter_State(SCAN_STATE_POINT_BASELINE, now_ms);
+          }
+          else
+          {
+            Scan_Enter_State(SCAN_STATE_END_TARE, now_ms);
+          }
+          advanced = 1U;
+        }
+        break;
+
+      case SCAN_STATE_END_TARE:
+        if (elapsed_ms >= SCAN_END_TARE_MS)
+        {
+          Scan_Finish(SCAN_STATE_DONE);
+        }
+        break;
+
+      default:
+        Scan_Finish(SCAN_STATE_ABORTED);
+        break;
+    }
+  } while (advanced && g_scan.active);
+
+  if (g_scan.active)
+  {
+    Scan_MaybeLog(HAL_GetTick());
+  }
+}
+
 /**
   * @brief  解析串口命令
   * @param  cmd: 命令字符串 (格式: "PWM:1500")
@@ -143,11 +520,51 @@ void Parse_Command(char* cmd)
   while (*cmd == ' ' || *cmd == '\t')
     cmd++;
 
-  if (strncmp(cmd, "PWM:", 4) == 0)
+  if (strncmp(cmd, "SCAN:", 5) == 0)
+  {
+    if (strcmp(cmd, "SCAN:START") == 0)
+    {
+      if (!Scan_Start())
+      {
+        UART1_Send_Text("ERR,SCAN_BUSY\r\n");
+        return;
+      }
+      UART1_Send_Text("OK,SCAN:START\r\n");
+      return;
+    }
+
+    if (strcmp(cmd, "SCAN:STOP") == 0)
+    {
+      if (!g_scan.active)
+      {
+        UART1_Send_Text("ERR,SCAN_IDLE\r\n");
+        return;
+      }
+      UART1_Send_Text("OK,SCAN:STOP\r\n");
+      (void)Scan_Stop();
+      return;
+    }
+
+    if (strcmp(cmd, "SCAN:STATUS") == 0)
+    {
+      Scan_Report_Status();
+      return;
+    }
+
+    UART1_Send_Text("ERR,BAD_SCAN_CMD\r\n");
+    return;
+  }
+  else if (strncmp(cmd, "PWM:", 4) == 0)
   {
     char* value_str = cmd + 4;
     char* endptr = NULL;
     long value = strtol(value_str, &endptr, 10);
+
+    if (g_scan.active)
+    {
+      UART1_Send_Text("ERR,SCAN_BUSY\r\n");
+      return;
+    }
 
     if (endptr == value_str)
     {
@@ -185,10 +602,7 @@ void Parse_Command(char* cmd)
   }
   else
   {
-#if !PURE_USART2_OUTPUT
-    const char* err = "ERR,UNKNOWN_CMD\r\n";
-    HAL_UART_Transmit(&huart1, (uint8_t*)err, (uint16_t)strlen(err), 100);
-#endif
+    UART1_Send_Text("ERR,UNKNOWN_CMD\r\n");
   }
 }
 
@@ -393,10 +807,11 @@ int main(void)
     Process_Pending_Command();
     Flush_USART2_Debug_Passthrough();
     zn5x_poll_timeout(HAL_GetTick());
+    Scan_Process();
 
     // 定时上报状态
 #if !PURE_USART2_OUTPUT
-    if (HAL_GetTick() - last_report_time >= REPORT_INTERVAL)
+    if ((!g_scan.active) && (HAL_GetTick() - last_report_time >= REPORT_INTERVAL))
     {
         Report_Status();
         last_report_time = HAL_GetTick();
