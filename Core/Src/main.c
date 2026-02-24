@@ -71,9 +71,8 @@ typedef struct
 // 上报周期 (ms)
 #define REPORT_INTERVAL 200
 
-#define SCAN_FWD_START_PWM    1520U
-#define SCAN_STEP_PWM         20U
-#define SCAN_POINT_COUNT      25U
+// 点位表: 死区附近(1510~1600)步长10，远端(1620~2000)步长20，共30点
+#define SCAN_POINT_COUNT      30U
 #define SCAN_BASELINE_MS      3000U
 #define SCAN_SETTLE_MS        2000U
 #define SCAN_STEADY_MS        4000U
@@ -181,13 +180,25 @@ static void UART1_Send_Text(const char *msg)
 #endif
 }
 
+/* PWM点位表: 0~9 为死区附近密集段(步长10), 10~29 为粗扫段(步长20) */
+static const uint16_t g_scan_pwm_table[SCAN_POINT_COUNT] = {
+  /* dense zone: 1510..1600, step 10 (10 pts) */
+  1510U, 1520U, 1530U, 1540U, 1550U,
+  1560U, 1570U, 1580U, 1590U, 1600U,
+  /* coarse zone: 1620..2000, step 20 (20 pts) */
+  1620U, 1640U, 1660U, 1680U, 1700U,
+  1720U, 1740U, 1760U, 1780U, 1800U,
+  1820U, 1840U, 1860U, 1880U, 1900U,
+  1920U, 1940U, 1960U, 1980U, 2000U,
+};
+
 static uint16_t Scan_Target_For_Index(uint8_t index)
 {
   if (index >= SCAN_POINT_COUNT)
   {
     index = (uint8_t)(SCAN_POINT_COUNT - 1U);
   }
-  return (uint16_t)(SCAN_FWD_START_PWM + ((uint16_t)index * SCAN_STEP_PWM));
+  return g_scan_pwm_table[index];
 }
 
 static const char *Scan_State_Name(ScanRunState state)
@@ -365,6 +376,7 @@ uint8_t Scan_Start(void)
   g_scan.state = SCAN_STATE_IDLE;
 
   now_ms = HAL_GetTick();
+  UART1_Send_Text("#t_ms,u_cmd,target_pwm,phase_id,T_meas\r\n");
   Scan_Enter_State(SCAN_STATE_START_TARE, now_ms);
   return 1U;
 }
