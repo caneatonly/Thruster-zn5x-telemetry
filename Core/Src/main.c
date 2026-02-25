@@ -72,7 +72,7 @@ typedef struct
 #define REPORT_INTERVAL 200
 
 // 点位表: 死区附近(1510~1600)步长10，远端(1620~2000)步长20，共30点
-#define SCAN_POINT_COUNT      30U
+#define SCAN_POINT_COUNT      52U
 #define SCAN_BASELINE_MS      3000U
 #define SCAN_SETTLE_MS        2000U
 #define SCAN_STEADY_MS        4000U
@@ -182,14 +182,20 @@ static void UART1_Send_Text(const char *msg)
 
 /* PWM点位表: 0~9 为死区附近密集段(步长10), 10~29 为粗扫段(步长20) */
 static const uint16_t g_scan_pwm_table[SCAN_POINT_COUNT] = {
-  /* dense zone: 1510..1600, step 10 (10 pts) */
-  1510U, 1520U, 1530U, 1540U, 1550U,
-  1560U, 1570U, 1580U, 1590U, 1600U,
-  /* coarse zone: 1620..2000, step 20 (20 pts) */
-  1620U, 1640U, 1660U, 1680U, 1700U,
-  1720U, 1740U, 1760U, 1780U, 1800U,
-  1820U, 1840U, 1860U, 1880U, 1900U,
-  1920U, 1940U, 1960U, 1980U, 2000U,
+  /* ultra-dense near neutral: 1501..1505, step 1 (5 pts) */
+  1501U, 1502U, 1503U, 1504U, 1505U,
+  /* dense zone: 1510..1650, step 5 (29 pts) */
+  1510U, 1515U, 1520U, 1525U,
+  1530U, 1535U, 1540U, 1545U, 1550U,
+  1555U, 1560U, 1565U, 1570U, 1575U,
+  1580U, 1585U, 1590U, 1595U, 1600U,
+  1605U, 1610U, 1615U, 1620U, 1625U,
+  1630U, 1635U, 1640U, 1645U, 1650U,
+  /* coarse zone: 1660..2000, step 20 (18 pts) */
+  1660U, 1680U, 1700U, 1720U, 1740U,
+  1760U, 1780U, 1800U, 1820U, 1840U,
+  1860U, 1880U, 1900U, 1920U, 1940U,
+  1960U, 1980U, 2000U,
 };
 
 static uint16_t Scan_Target_For_Index(uint8_t index)
